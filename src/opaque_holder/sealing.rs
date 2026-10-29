@@ -166,7 +166,22 @@ impl OpaqueHolder {
     /// on every error. Wallet alone adopts a durable candidate; authentic old
     /// ciphertext is not an anti-rollback receipt or current authority.
     pub fn restored(&self, sealed: &SealedHolder) -> Result<Self, Error> {
-        let sealing = self
+        self.restored_by(self, sealed)
+    }
+
+    /// Open `sealed` with `opener`'s bound key (a predecessor key of the same seeded
+    /// identity) and return a candidate bound to THIS engine's key, so every later
+    /// seal uses the current key. Used by key custody to move holder state to a new
+    /// sealing key after a rotation; no key or plaintext crosses this API.
+    pub fn restored_by(&self, opener: &Self, sealed: &SealedHolder) -> Result<Self, Error> {
+        if opener.secret.0 != self.secret.0 {
+            return Err(Error::InvalidSealedHolder);
+        }
+        let sealing = opener
+            .sealing
+            .as_ref()
+            .ok_or(Error::HolderSealingUnavailable)?;
+        let bound = self
             .sealing
             .as_ref()
             .ok_or(Error::HolderSealingUnavailable)?;
@@ -238,7 +253,7 @@ impl OpaqueHolder {
             passport,
             root_board,
             stamps,
-            sealing: Some(Arc::clone(sealing)),
+            sealing: Some(Arc::clone(bound)),
         })
     }
 }
