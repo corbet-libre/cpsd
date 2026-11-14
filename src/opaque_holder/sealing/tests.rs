@@ -264,3 +264,60 @@ fn authenticated_foreign_or_empty_stamp_state_is_refused() {
     );
     assert!(original.stamps.is_empty());
 }
+
+// K1 S4 (class R holder sealing): a holder built with opening-only keys restores
+// state sealed under any of them, and every candidate seals under the current key
+// alone, so a party holding only an older key cannot open the next save.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn opening_keys_only_open_and_every_restored_candidate_seals_under_the_current_key() {
+    let mut rng = StdRng::seed_from_u64(31);
+    let under = |key: u8| {
+        OpaqueHolder::from_seed_and_sealing_key(&mut [7; 32], &mut [key; 32], b"wallet-a").unwrap()
+    };
+    let legacy = under(1).seal(&mut rng).unwrap();
+    let previous = under(2).seal(&mut rng).unwrap();
+    let mut seed = [7; 32];
+    let mut key = [3; 32];
+    let mut opening = [[2; 32], [1; 32]];
+    let current =
+        OpaqueHolder::from_seed_and_sealing_keys(&mut seed, &mut key, &mut opening, b"wallet-a")
+            .unwrap();
+    assert_eq!((seed, key, opening), ([0; 32], [0; 32], [[0; 32]; 2]));
+    for sealed in [&legacy, &previous, &current.seal(&mut rng).unwrap()] {
+        let restored = current.restored(sealed).unwrap();
+        assert_eq!(restored.issuer_tag(), current.issuer_tag());
+        let resealed = restored.seal(&mut rng).unwrap();
+        // The next save opens under the current key, never under an older one.
+        under(3).restored(&resealed).unwrap();
+        assert!(under(2).restored(&resealed).is_err());
+        assert!(under(1).restored(&resealed).is_err());
+        // The restored candidate keeps the opening keys: older state still opens.
+        restored.restored(&legacy).unwrap();
+    }
+    // Another holder's key, another context or another seed opens nothing.
+    assert!(under(4).restored(&legacy).is_err());
+    let other_context = OpaqueHolder::from_seed_and_sealing_keys(
+        &mut [7; 32],
+        &mut [3; 32],
+        &mut [[1; 32]],
+        b"wallet-b",
+    )
+    .unwrap();
+    assert!(other_context.restored(&legacy).is_err());
+    let other_seed = OpaqueHolder::from_seed_and_sealing_keys(
+        &mut [9; 32],
+        &mut [3; 32],
+        &mut [[1; 32]],
+        b"wallet-a",
+    )
+    .unwrap();
+    assert!(other_seed.restored(&legacy).is_err());
+    // Inputs are wiped on refusal too.
+    let mut opening = [[5; 32]];
+    assert!(
+        OpaqueHolder::from_seed_and_sealing_keys(&mut [7; 32], &mut [3; 32], &mut opening, b"")
+            .is_err()
+    );
+    assert_eq!(opening, [[0; 32]]);
+}

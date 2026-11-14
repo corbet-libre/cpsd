@@ -14,6 +14,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub(super) struct HolderSeal {
     cipher: XChaCha20Poly1305,
+    // Opening only, tried in order after `cipher`; nothing ever seals under them.
+    openers: Vec<XChaCha20Poly1305>,
     aad: Vec<u8>,
 }
 
@@ -71,20 +73,45 @@ impl OpaqueHolder {
         key: &mut [u8; 32],
         wallet_context: &[u8],
     ) -> Result<Self, Error> {
+        Self::from_seed_and_sealing_keys(seed, key, &mut [], wallet_context)
+    }
+
+    /// As [`Self::from_seed_and_sealing_key`], plus opening-only keys of the same
+    /// holder (older keys, in the order to try). [`Self::restored`] tries `key`, then
+    /// each of them, and every candidate it returns seals under `key` alone, so the
+    /// next save is out of an older key's reach. No API seals under an opening key.
+    /// Every input is wiped on every return.
+    pub fn from_seed_and_sealing_keys(
+        seed: &mut [u8; 32],
+        key: &mut [u8; 32],
+        opening: &mut [[u8; 32]],
+        wallet_context: &[u8],
+    ) -> Result<Self, Error> {
         let seed_copy = Zeroizing::new(*seed);
         let key_copy = Zeroizing::new(*key);
+        let opening_copy = Zeroizing::new(opening.to_vec());
         seed.zeroize();
         key.zeroize();
+        opening.iter_mut().for_each(Zeroize::zeroize);
         if wallet_context.is_empty() || wallet_context.len() > 4096 {
             return Err(Error::InvalidSealedHolder);
         }
         let cipher = XChaCha20Poly1305::new_from_slice(key_copy.as_slice())
             .map_err(|_| Error::InvalidSealedHolder)?;
+        let openers = opening_copy
+            .iter()
+            .map(|key| XChaCha20Poly1305::new_from_slice(key.as_slice()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Error::InvalidSealedHolder)?;
         let mut aad = b"cpsd.opaque-holder.v1\0".to_vec();
         aad.extend_from_slice(wallet_context);
         let mut seed_copy = seed_copy;
         let mut holder = Self::from_seed(&mut seed_copy);
-        holder.sealing = Some(Arc::new(HolderSeal { cipher, aad }));
+        holder.sealing = Some(Arc::new(HolderSeal {
+            cipher,
+            openers,
+            aad,
+        }));
         Ok(holder)
     }
 
@@ -162,41 +189,33 @@ impl OpaqueHolder {
     }
 
     /// Restore into a separate nonexporting candidate under this exact private
-    /// key, context and seeded identity. The existing engine remains unchanged
-    /// on every error. Wallet alone adopts a durable candidate; authentic old
-    /// ciphertext is not an anti-rollback receipt or current authority.
+    /// key, context and seeded identity, or under one of its opening-only keys. The
+    /// candidate keeps this engine's keys, so it seals under the current key alone.
+    /// The existing engine remains unchanged on every error. Wallet alone adopts a
+    /// durable candidate; authentic old ciphertext is not an anti-rollback receipt
+    /// or current authority.
     pub fn restored(&self, sealed: &SealedHolder) -> Result<Self, Error> {
-        self.restored_by(self, sealed)
-    }
-
-    /// Open `sealed` with `opener`'s bound key (a predecessor key of the same seeded
-    /// identity) and return a candidate bound to THIS engine's key, so every later
-    /// seal uses the current key. Used by key custody to move holder state to a new
-    /// sealing key after a rotation; no key or plaintext crosses this API.
-    pub fn restored_by(&self, opener: &Self, sealed: &SealedHolder) -> Result<Self, Error> {
-        if opener.secret.0 != self.secret.0 {
-            return Err(Error::InvalidSealedHolder);
-        }
-        let sealing = opener
-            .sealing
-            .as_ref()
-            .ok_or(Error::HolderSealingUnavailable)?;
         let bound = self
             .sealing
             .as_ref()
             .ok_or(Error::HolderSealingUnavailable)?;
         let (nonce, ciphertext) = sealed.parts()?;
+        let nonce = XNonce::try_from(nonce.as_slice()).map_err(|_| Error::InvalidSealedHolder)?;
         let plaintext = Zeroizing::new(
-            sealing
-                .cipher
-                .decrypt(
-                    &XNonce::try_from(nonce.as_slice()).map_err(|_| Error::InvalidSealedHolder)?,
-                    Payload {
-                        msg: ciphertext,
-                        aad: &sealing.aad,
-                    },
-                )
-                .map_err(|_| Error::InvalidSealedHolder)?,
+            std::iter::once(&bound.cipher)
+                .chain(&bound.openers)
+                .find_map(|cipher| {
+                    cipher
+                        .decrypt(
+                            &nonce,
+                            Payload {
+                                msg: ciphertext,
+                                aad: &bound.aad,
+                            },
+                        )
+                        .ok()
+                })
+                .ok_or(Error::InvalidSealedHolder)?,
         );
         // The explicit kind byte selects the declared codec; anything else is
         // handed to the original reader, which rejects unknown kinds.
