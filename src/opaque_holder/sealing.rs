@@ -98,11 +98,14 @@ impl OpaqueHolder {
         }
         let cipher = XChaCha20Poly1305::new_from_slice(key_copy.as_slice())
             .map_err(|_| Error::InvalidSealedHolder)?;
-        let openers = opening_copy
-            .iter()
-            .map(|key| XChaCha20Poly1305::new_from_slice(key.as_slice()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| Error::InvalidSealedHolder)?;
+        // Sized once: a reallocation would free an unwiped copy of the key schedules.
+        let mut openers = Vec::with_capacity(opening_copy.len());
+        for key in opening_copy.iter() {
+            openers.push(
+                XChaCha20Poly1305::new_from_slice(key.as_slice())
+                    .map_err(|_| Error::InvalidSealedHolder)?,
+            );
+        }
         let mut aad = b"cpsd.opaque-holder.v1\0".to_vec();
         aad.extend_from_slice(wallet_context);
         let mut seed_copy = seed_copy;
