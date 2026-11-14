@@ -187,6 +187,10 @@ separate nonexporting candidate after original identity, pending-opening and
 passport-signature checks. Neither method grants durability or currentness.
 Wallet must adopt the candidate only after its original matching Store receipt.
 The original `from_seed` constructor remains unbound and refuses sealing.
+`from_seed_and_sealing_keys` also binds opening-only keys of the same holder (Keys'
+predecessor keys after a rotation): `restored` tries the sealing key, then each
+opening key, and the candidate keeps the same keys, so it seals under the sealing
+key alone. No API seals under an opening key.
 
 The non-root aggregate and ciphertext containers retain original format2 kinds
 10 and11, with the unchanged v2 secret/pending/passport codecs. All existing
